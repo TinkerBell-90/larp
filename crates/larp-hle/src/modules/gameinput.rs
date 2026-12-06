@@ -152,6 +152,23 @@ impl PadState {
                 .iter()
                 .any(|v| v.abs() > 0.25)
     }
+
+    /// Whether the pad steers a cursor: the left stick well past its rest
+    /// (a drifting stick must not keep taking it from the mouse) or the
+    /// d-pad.
+    fn steers(&self) -> bool {
+        self.buttons & (UP | DOWN | LEFT | RIGHT) != 0 || self.left_x.hypot(self.left_y) > 0.5
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_drifting_stick_does_not_steer_but_a_push_or_the_d_pad_does() {
+    assert!(!PadState::default().steers());
+    assert!(!PadState { left_x: 0.3, left_y: -0.2, ..Default::default() }.steers());
+    assert!(!PadState { buttons: A, right_x: 1.0, left_trigger: 1.0, ..Default::default() }.steers());
+    assert!(PadState { left_y: 0.8, ..Default::default() }.steers());
+    assert!(PadState { buttons: LEFT, ..Default::default() }.steers());
 }
 
 /// A pad of the host's (not the script, not the keyboard) has pressed
@@ -820,6 +837,11 @@ impl State {
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
+        }
+        // The pads as read, before the keyboard's stand-in: one steering
+        // gives the world map's cursor back to the title (#1323).
+        if pads.iter().flatten().any(PadState::steers) {
+            crate::mapmouse::pad_took_cursor();
         }
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();

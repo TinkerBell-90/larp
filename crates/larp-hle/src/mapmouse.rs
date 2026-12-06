@@ -688,6 +688,10 @@ struct Ui {
     swallow_lmb: bool,
     swallow_mmb: bool,
     swallow_rmb: bool,
+    /// Where the last mouse move was, since the map opened: a move to the
+    /// same place (the one the host sends when the cursor is let go at
+    /// the map's opening) is no use of the mouse (#1323).
+    last_move: Option<(i32, i32)>,
     pulses: Vec<Pulse>,
 }
 
@@ -700,8 +704,15 @@ impl Ui {
             swallow_lmb: false,
             swallow_mmb: false,
             swallow_rmb: false,
+            last_move: None,
             pulses: Vec::new(),
         }
+    }
+
+    /// A move to `(x, y)`: whether the mouse really moved. The first move
+    /// after the map opens only gives where the cursor is.
+    fn really_moved(&mut self, x: i32, y: i32) -> bool {
+        self.last_move.replace((x, y)).is_some_and(|last| last != (x, y))
     }
 
     fn push(&mut self, press: Press, now: u64) {
@@ -804,7 +815,9 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             };
             CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
             CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
-            CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+            if ui.really_moved(x, y) {
+                CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+            }
             if let Some((dx, dy, prev_norm)) = ui.moved(x, y, norm)
                 && (dx != 0 || dy != 0)
             {
@@ -869,6 +882,15 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             }
         }
         _ => {}
+    }
+}
+
+/// A pad steered on the map (left stick or d-pad): the map's cursor is the
+/// title's again, moved by the pad, until the mouse moves, clicks or
+/// scrolls (#1323).
+pub(crate) fn pad_took_cursor() {
+    if CURSOR_ACTIVE.swap(false, Ordering::Relaxed) {
+        tracing::debug!("mouse and keyboard: the pad took the map cursor back from the mouse");
     }
 }
 
@@ -1049,6 +1071,19 @@ mod tests {
         });
         assert_eq!(ui.moved(105, 100, [0.2, 0.1]), Some((5, 0, [0.1, 0.1])));
         assert_eq!(ui.moved(107, 103, [0.3, 0.2]), Some((2, 3, [0.2, 0.1])));
+    }
+
+    #[test]
+    fn a_move_to_the_same_place_is_no_use_of_the_mouse() {
+        let mut ui = Ui::new();
+        // The first move after the map opens: only where the cursor is.
+        assert!(!ui.really_moved(640, 360));
+        assert!(!ui.really_moved(640, 360));
+        assert!(ui.really_moved(641, 360));
+        assert!(!ui.really_moved(641, 360));
+        // The map closing and opening again starts over.
+        let mut ui = Ui::new();
+        assert!(!ui.really_moved(10, 10));
     }
 
     #[test]
