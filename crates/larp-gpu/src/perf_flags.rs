@@ -47,3 +47,19 @@ pub(crate) fn opt_release_held() -> bool {
         "non-blocking release_held + bounded COM reaper",
     )
 }
+
+/// Opt-in (off unless `LARP_OPT_COPY_INLINE=1`): the fed heap's and the
+/// small sends' copies recorded on the graphics queue ahead of the
+/// submission, behind full barriers, in place of the copy queue: no host
+/// queue waits on the copy queue for them. For drivers where the copy queue
+/// is a compute ring (RADV without a transfer queue) and its cross-queue
+/// waits leave the graphics queue idle.
+#[inline]
+pub(crate) fn opt_copy_inline() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_OPT_COPY_INLINE").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"));
+        tracing::info!(on, "perf: copies inline on the graphics queue (LARP_OPT_COPY_INLINE)");
+        on
+    })
+}

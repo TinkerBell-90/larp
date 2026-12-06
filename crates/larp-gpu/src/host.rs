@@ -96,6 +96,16 @@ pub(crate) struct Host {
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
     copy_waited: Mutex<[u64; 2]>,
+    /// `LARP_OPT_COPY_INLINE`: signalled on the graphics queue behind the
+    /// copies recorded there in place of the copy queue
+    /// ([`Host::inline_copies`]); the last value signalled, and per host
+    /// queue the value it waited for or is behind by order
+    /// ([`Host::behind_copies`]).
+    inline_fence: ID3D12Fence,
+    inline_sent: std::sync::atomic::AtomicU64,
+    inline_waited: Mutex<[u64; 2]>,
+    /// The value of `inline_fence` the copy queue was told to wait for last.
+    copy_inline_waited: std::sync::atomic::AtomicU64,
     /// Signalled on the graphics queue behind each send that maps chunks
     /// of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
     /// value signalled, and the value the copy queue was told to wait for
@@ -1879,6 +1889,7 @@ fn create() -> windows::core::Result<Host> {
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let inline_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
@@ -1899,6 +1910,10 @@ fn create() -> windows::core::Result<Host> {
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
+            inline_fence,
+            inline_sent: std::sync::atomic::AtomicU64::new(0),
+            inline_waited: Mutex::new([0; 2]),
+            copy_inline_waited: std::sync::atomic::AtomicU64::new(0),
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -6422,6 +6437,129 @@ impl Host {
     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into a single
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
+    /// `LARP_OPT_COPY_INLINE`: `copies` recorded on one list of the
+    /// graphics queue, sent there ahead of submission `number`'s lists:
+    /// behind a barrier on all earlier work of the queue, runs that overlap
+    /// apart by copy barriers, and a barrier making the copies' writes seen
+    /// by all later work. The graphics queue is behind them by its order;
+    /// the compute queue waits for `inline_fence` at its next submission
+    /// ([`Host::behind_copies`]). Under the submission lock.
+    fn inline_copies(&self, number: u64, copies: &[CopyRef<'_>]) {
+        let _zone = larp_tracy::zone!("inline_copies");
+        let mut runs = copy_runs(copies);
+        if runs.is_empty() {
+            return;
+        }
+        // Behind every copy the copy queue was sent so far (other paths
+        // still use it): the same destinations, written in order.
+        self.behind_copies(crate::queues::GRAPHICS);
+        let Some((lease, list)) = self.small_list() else {
+            fail(format_args!("no host list for the inline copies"));
+        };
+        let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() else {
+            fail(format_args!("the inline copies need ID3D12GraphicsCommandList7"));
+        };
+        let barrier = |sync_before, access_before, sync_after, access_after| D3D12_GLOBAL_BARRIER {
+            SyncBefore: sync_before,
+            SyncAfter: sync_after,
+            AccessBefore: access_before,
+            AccessAfter: access_after,
+        };
+        let before = barrier(
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_ACCESS_COMMON,
+            D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_COMMON,
+        );
+        let between = barrier(
+            D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_COPY_DEST,
+            D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_COPY_DEST,
+        );
+        let after = barrier(
+            D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST,
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_ACCESS_COMMON,
+        );
+        let group = |b: &D3D12_GLOBAL_BARRIER| D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: b },
+        };
+        let mut local = [0u64; 2 * COPY_CLASSES];
+        crate::cardzones::layer(&list, true, "layer: copies inline");
+        // SAFETY: the list is open on this thread's direct allocator; the
+        // buffers stay live until `number` has finished (the caller retires
+        // them as for the copy queue, and `number` is behind these copies).
+        let sent = unsafe {
+            (|| -> windows::core::Result<()> {
+                list7.Barrier(&[group(&before)]);
+                for (r_idx, run) in runs.iter_mut().enumerate() {
+                    if r_idx > 0 {
+                        list7.Barrier(&[group(&between)]);
+                    }
+                    if run.len() > 2 {
+                        run.sort_unstable_by_key(|&i| {
+                            let c = &copies[i];
+                            (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at)
+                        });
+                    }
+                    let mut i = 0;
+                    while i < run.len() {
+                        let first = &copies[run[i]];
+                        let mut len = first.len;
+                        while i + 1 < run.len() {
+                            let next = &copies[run[i + 1]];
+                            if next.class as usize == first.class as usize
+                                && next.to.as_raw() == first.to.as_raw()
+                                && next.from.as_raw() == first.from.as_raw()
+                                && first.at + len == next.at
+                                && first.offset + len == next.offset
+                            {
+                                len += next.len;
+                                i += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        list.CopyBufferRegion(first.to, first.at, first.from, first.offset, len);
+                        local[2 * first.class as usize] += 1;
+                        local[2 * first.class as usize + 1] += len;
+                        i += 1;
+                    }
+                }
+                list7.Barrier(&[group(&after)]);
+                crate::cardzones::layer_close(&list);
+                crate::submitzones::host(|| -> windows::core::Result<()> {
+                    list.Close()?;
+                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    Ok(())
+                })?;
+                Ok(())
+            })()
+        };
+        if let Err(e) = sent {
+            fail(format_args!("the inline copies could not be sent ({e})"));
+        }
+        self.card_sent(crate::queues::GRAPHICS);
+        let value = self.inline_sent.load(Ordering::Acquire) + 1;
+        // SAFETY: our queue and our fence.
+        if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Signal(&self.inline_fence, value) } {
+            fail(format_args!("the inline copies' fence could not be signalled ({e})"));
+        }
+        self.inline_sent.store(value, Ordering::Release);
+        self.inline_waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::GRAPHICS] = value;
+        keep_small(number, (lease, list), Vec::new());
+        for (idx, val) in local.into_iter().enumerate() {
+            if val != 0 {
+                COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+            }
+        }
+        COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+    }
+
     fn small_and_heap_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take();
@@ -6477,7 +6615,11 @@ impl Host {
                     });
                 }
             }
-            self.copy_send_refs(number, &copies);
+            if crate::perf_flags::opt_copy_inline() {
+                self.inline_copies(number, &copies);
+            } else {
+                self.copy_send_refs(number, &copies);
+            }
             drop(copies);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
@@ -6700,6 +6842,19 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        // `LARP_OPT_COPY_INLINE`: behind the copies sent inline on the
+        // graphics queue so far (the same destinations, written in order).
+        let inline = self.inline_sent.load(Ordering::Acquire);
+        if inline > self.copy_inline_waited.load(Ordering::Relaxed) {
+            self.copy_inline_waited.store(inline, Ordering::Relaxed);
+            // SAFETY: a plain query; then our queue and our fence, at a value
+            // whose signal is on the graphics queue already.
+            if unsafe { self.inline_fence.GetCompletedValue() } < inline {
+                if let Err(e) = unsafe { self.copy_queue.Wait(&self.inline_fence, inline) } {
+                    fail(format_args!("the copy queue could not be told to wait for the inline copies ({e})"));
+                }
+            }
+        }
         let opt = crate::perf_flags::opt_copy_batch();
         let mut runs = copy_runs(copies);
         if runs.is_empty() {
@@ -6838,6 +6993,20 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
+        let inline = self.inline_sent.load(Ordering::Acquire);
+        if inline != 0 {
+            let mut waited = self.inline_waited.lock().unwrap_or_else(|e| e.into_inner());
+            if inline > waited[queue] {
+                waited[queue] = inline;
+                // SAFETY: a plain query; then our queue and our fence, at a
+                // value whose signal is on the graphics queue already.
+                if unsafe { self.inline_fence.GetCompletedValue() } < inline {
+                    if let Err(e) = unsafe { self.queues[queue].Wait(&self.inline_fence, inline) } {
+                        fail(format_args!("a host queue could not be told to wait for the inline copies ({e})"));
+                    }
+                }
+            }
+        }
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
             // SAFETY: our queue and its fence.
