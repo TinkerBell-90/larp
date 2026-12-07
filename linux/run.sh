@@ -102,7 +102,7 @@ case "$PROFILE" in
 esac
 
 if [[ "$RUN_SETUP" -eq 1 && "$PRINT_ENV" -eq 0 ]]; then
-  "$SCRIPT_DIR/setup.sh"
+  bash "$SCRIPT_DIR/setup.sh"
 fi
 
 if [[ "$PRINT_ENV" -eq 0 ]] && ! command -v umu-run >/dev/null 2>&1; then
