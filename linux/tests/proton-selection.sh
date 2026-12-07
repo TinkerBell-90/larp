@@ -139,6 +139,20 @@ check "AMD: ... but an explicit PROTONPATH to it is kept" \
   "$(pick "$home" amd "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-3")" \
   "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-3"
 
+# GE-Proton 11's release archives unpack to GE-Proton11-<n>-x86_64 (and
+# -aarch64): the same rules hold for those names.
+home="$(fake_home)"
+experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+fake_proton "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-3-x86_64" fsr4
+check "AMD: GE-Proton 11 before 11-16 named as its archive (-x86_64) is not picked by itself" \
+  "$(pick "$home" amd)" "$experimental"
+
+home="$(fake_home)"
+fake_proton "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-3-x86_64" fsr4
+fake_proton "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-16-x86_64" fsr4
+check "AMD: GE-Proton 11-16 named as its archive (-x86_64) is picked" \
+  "$(pick "$home" amd)" "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-16-x86_64"
+
 home="$(fake_home)"
 fake_proton "$home/.local/share/Steam/compatibilitytools.d/GE-Proton12-1" fsr4
 check "AMD: a later GE-Proton major is picked" \

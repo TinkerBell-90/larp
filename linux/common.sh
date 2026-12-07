@@ -127,7 +127,8 @@ larp_find_fsr4_proton() {
   while IFS=$'\t' read -r name cand; do
     # GE-Proton 11 before 11-16 crashes RADV once host ray tracing starts
     # (11-3 seen): not picked by itself (PROTONPATH can still name one).
-    if [[ "$name" =~ ^GE-Proton11-([0-9]+)$ ]]; then
+    # Its release archives unpack to GE-Proton11-<n>-x86_64 (or -aarch64).
+    if [[ "$name" =~ ^GE-Proton11-([0-9]+)(-x86_64|-aarch64)?$ ]]; then
       minor="${BASH_REMATCH[1]}"
       if ((10#$minor < 16)); then
         continue
